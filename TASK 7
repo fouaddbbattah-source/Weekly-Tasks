@@ -1,0 +1,214 @@
+import os
+
+files = {
+    ".github/workflows/ci.yml": """name: CI - Tests & Lint
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: backend/requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx
+
+      - name: Run pytest suite
+        env:
+          DATABASE_URL: "sqlite:///./ci_test.db"
+          API_WRITE_TOKEN: "ci-test-token"
+        run: pytest -v
+""",
+    "render.yaml": """services:
+  - type: web
+    name: devinsight-ai-lite
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      - key: DATABASE_URL
+        sync: false
+      - key: API_WRITE_TOKEN
+        sync: false
+""",
+    "backend/app/security.py": """import os
+from fastapi import Header, HTTPException, status
+
+
+def require_write_token(x_api_key: str | None = Header(default=None)) -> None:
+    expected = os.getenv("API_WRITE_TOKEN")
+    if not expected:
+        return
+    if x_api_key != expected:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing X-API-Key header.",
+        )
+""",
+    "backend/app/classifier_service.py": """from pathlib import Path
+import joblib
+
+
+class IssueClassifier:
+    def __init__(self, model_path: Path | None = None):
+        default_path = Path(__file__).resolve().parents[2] / "ml" / "artifacts" / "issue_category_pipeline.joblib"
+        self.model_path = model_path or default_path
+        self._model = None
+
+    def load(self):
+        if self._model is None and self.model_path.exists():
+            self._model = joblib.load(self.model_path)
+        return self._model
+
+    def predict_category(self, text: str) -> str:
+        model = self.load()
+        if model is None:
+            lowered = text.lower()
+            if any(k in lowered for k in ("crash", "500", "error", "bug", "timeout")):
+                return "Bug"
+            if any(k in lowered for k in ("doc", "readme", "guide")):
+                return "Documentation"
+            if any(k in lowered for k in ("slow", "latency", "cache", "index")):
+                return "Performance"
+            return "Feature"
+        return str(model.predict([text])[0])
+""",
+    "backend/tests/__init__.py": "",
+    "backend/tests/conftest.py": """import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.database import Base, get_db
+from app.main import app
+
+
+class FakeClassifier:
+    def predict_category(self, text: str) -> str:
+        return "Bug" if "crash" in text.lower() else "Feature"
+
+
+@pytest.fixture()
+def client(monkeypatch):
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    TestingSessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    Base.metadata.create_all(bind=engine)
+
+    def override_get_db():
+        db = TestingSessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    monkeypatch.setenv("API_WRITE_TOKEN", "test-secret-key")
+    app.dependency_overrides[get_db] = override_get_db
+
+    with TestClient(app) as test_client:
+        yield test_client
+
+    app.dependency_overrides.clear()
+    Base.metadata.drop_all(bind=engine)
+""",
+    "backend/tests/test_issues_api.py": """def test_health_endpoint(client):
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
+def test_create_and_retrieve_issue_workflow(client):
+    headers = {"X-API-Key": "test-secret-key"}
+    payload = {
+        "external_key": "ISS-701",
+        "title": "App crashes on startup",
+        "description": "Reproduced on Android 14",
+        "severity": "Critical",
+        "status": "Open",
+    }
+    create_res = client.post("/issues", json=payload, headers=headers)
+    assert create_res.status_code == 201
+    created = create_res.json()
+    issue_id = created["id"]
+
+    get_res = client.get(f"/issues/{issue_id}")
+    assert get_res.status_code == 200
+    assert get_res.json()["external_key"] == "ISS-701"
+    assert len(get_res.json()["audit_entries"]) == 1
+
+
+def test_reject_invalid_payload(client):
+    headers = {"X-API-Key": "test-secret-key"}
+    bad_payload = {
+        "external_key": "bad",
+        "title": "x",
+        "severity": "Urgent",
+    }
+    res = client.post("/issues", json=bad_payload, headers=headers)
+    assert res.status_code == 422
+
+
+def test_denied_access_without_api_key(client):
+    payload = {
+        "external_key": "ISS-702",
+        "title": "Unauthorized create attempt",
+        "severity": "Low",
+        "status": "Open",
+    }
+    res = client.post("/issues", json=payload)
+    assert res.status_code == 401
+
+
+def test_update_and_delete_issue(client):
+    headers = {"X-API-Key": "test-secret-key"}
+    create_res = client.post(
+        "/issues",
+        json={
+            "external_key": "ISS-703",
+            "title": "Temporary issue",
+            "severity": "Medium",
+            "status": "Open",
+        },
+        headers=headers,
+    )
+    issue_id = create_res.json()["id"]
+
+    patch_res = client.patch(f"/issues/{issue_id}", json={"status": "Closed"}, headers=headers)
+    assert patch_res.status_code == 200
+    assert patch_res.json()["status"] == "Closed"
+
+    del_res = client.delete(f"/issues/{issue_id}", headers=headers)
+    assert del_res.status_code == 204
+
+    missing_res = client.get(f"/issues/{issue_id}")
+    assert missing_res.status_code == 404
+""",
+    "backend/DEPLOYMENT.md": """# Week 07 — Testing
