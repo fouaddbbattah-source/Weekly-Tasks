@@ -1,0 +1,204 @@
+import os
+
+ROOT = "devinsight-ai-lite"
+
+files = {
+    ".gitignore": """venv/
+.venv/
+__pycache__/
+*.pyc
+""",
+    "src/__init__.py": "",
+    "src/models.py": """class Issue:
+    def __init__(self, issue_id: str, title: str, priority: str, status: str):
+        self.id = issue_id
+        self.title = title
+        self.priority = priority
+        self.status = status
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "title": self.title,
+            "priority": self.priority,
+            "status": self.status,
+        }
+
+    def __repr__(self) -> str:
+        return f"[{self.id}] {self.title} | Priority: {self.priority} | Status: {self.status}"
+""",
+    "src/processor.py": """import json
+from typing import Dict, List, Tuple
+from models import Issue
+
+VALID_PRIORITIES = {"Low", "Medium", "High", "Critical"}
+VALID_STATUSES = {"Open", "In Progress", "Closed"}
+PRIORITY_ORDER = {"Critical": 1, "High": 2, "Medium": 3, "Low": 4}
+
+
+def load_records(filepath: str) -> List[dict]:
+    try:
+        with open(filepath, "r", encoding="utf-8") as file:
+            data = json.load(file)
+            if not isinstance(data, list):
+                raise ValueError("JSON root must be a list of issue records.")
+            return data
+    except FileNotFoundError:
+        print(f"Error: File '{filepath}' not found.")
+        return []
+    except json.JSONDecodeError:
+        print(f"Error: File '{filepath}' contains invalid JSON.")
+        return []
+    except ValueError as e:
+        print(f"Error: {e}")
+        return []
+
+
+def validate_records(raw_records: List[dict]) -> Tuple[Dict[str, Issue], List[str]]:
+    valid_issues: Dict[str, Issue] = {}
+    seen_ids = set()
+    errors: List[str] = []
+
+    if not raw_records:
+        errors.append("Warning: The input record list is empty.")
+        return valid_issues, errors
+
+    for index, record in enumerate(raw_records, start=1):
+        issue_id = str(record.get("id", "")).strip()
+        title = str(record.get("title", "")).strip()
+        priority = str(record.get("priority", "")).strip()
+        status = str(record.get("status", "")).strip()
+
+        if not issue_id:
+            errors.append(f"Record #{index}: Missing ID.")
+            continue
+        if issue_id in seen_ids:
+            errors.append(f"Record #{index} ({issue_id}): Duplicate ID detected.")
+            continue
+        if not title:
+            errors.append(f"Record #{index} ({issue_id}): Missing title.")
+            continue
+        if priority not in VALID_PRIORITIES:
+            errors.append(f"Record #{index} ({issue_id}): Invalid priority '{priority}'.")
+            continue
+        if status not in VALID_STATUSES:
+            errors.append(f"Record #{index} ({issue_id}): Invalid status '{status}'.")
+            continue
+
+        seen_ids.add(issue_id)
+        valid_issues[issue_id] = Issue(issue_id, title, priority, status)
+
+    return valid_issues, errors
+
+
+def search_by_id(issues_map: Dict[str, Issue], issue_id: str) -> Issue | None:
+    return issues_map.get(issue_id)
+
+
+def search_by_keyword(issues_map: Dict[str, Issue], keyword: str) -> List[Issue]:
+    kw = keyword.lower()
+    return [issue for issue in issues_map.values() if kw in issue.title.lower()]
+
+
+def sort_by_priority(issues_map: Dict[str, Issue]) -> List[Issue]:
+    return sorted(
+        issues_map.values(),
+        key=lambda issue: PRIORITY_ORDER.get(issue.priority, 99),
+    )
+
+
+def generate_summary(issues_map: Dict[str, Issue]) -> dict:
+    by_priority: Dict[str, int] = {}
+    by_status: Dict[str, int] = {}
+
+    for issue in issues_map.values():
+        by_priority[issue.priority] = by_priority.get(issue.priority, 0) + 1
+        by_status[issue.status] = by_status.get(issue.status, 0) + 1
+
+    return {
+        "total_valid": len(issues_map),
+        "by_priority": by_priority,
+        "by_status": by_status,
+    }
+""",
+    "src/main.py": """import os
+from processor import (
+    generate_summary,
+    load_records,
+    search_by_id,
+    search_by_keyword,
+    sort_by_priority,
+    validate_records,
+)
+
+
+def run_demo(label: str, filepath: str):
+    print("\\n" + "=" * 60)
+    print(f"RUNNING: {label} ({filepath})")
+    print("=" * 60)
+
+    raw_data = load_records(filepath)
+    valid_issues, errors = validate_records(raw_data)
+
+    if errors:
+        print("\\n--- Validation Errors ---")
+        for err in errors:
+            print("  -", err)
+
+    print(f"\\n--- Valid Issues ({len(valid_issues)}) ---")
+    for issue in valid_issues.values():
+        print(" ", issue)
+
+    if valid_issues:
+        print("\\n--- Sorted by Priority ---")
+        for issue in sort_by_priority(valid_issues):
+            print(" ", issue)
+
+        print("\\n--- Search by ID: 'ISS-002' ---")
+        found = search_by_id(valid_issues, "ISS-002")
+        print(" ", found if found else "Not found")
+
+        print("\\n--- Search by Keyword: 'login' ---")
+        matches = search_by_keyword(valid_issues, "login")
+        for m in matches:
+            print(" ", m)
+        if not matches:
+            print("  No matches found.")
+
+        print("\\n--- Summary ---")
+        summary = generate_summary(valid_issues)
+        print(f"  Total Valid: {summary['total_valid']}")
+        print(f"  By Priority: {summary['by_priority']}")
+        print(f"  By Status:   {summary['by_status']}")
+
+
+if __name__ == "__main__":
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    run_demo("Valid Sample Data", os.path.join(base_dir, "data", "valid_issues.json"))
+    run_demo("Invalid / Boundary Data", os.path.join(base_dir, "data", "invalid_issues.json"))
+""",
+    "data/valid_issues.json": """[
+  {"id": "ISS-001", "title": "Fix login button crash on mobile", "priority": "Critical", "status": "Open"},
+  {"id": "ISS-002", "title": "Add dark mode toggle", "priority": "Low", "status": "In Progress"},
+  {"id": "ISS-003", "title": "Database timeout during login", "priority": "High", "status": "Open"},
+  {"id": "ISS-004", "title": "Update copyright year in footer", "priority": "Low", "status": "Closed"},
+  {"id": "ISS-005", "title": "Improve search bar speed", "priority": "Medium", "status": "Open"}
+]
+""",
+    "data/invalid_issues.json": """[
+  {"id": "ISS-001", "title": "Valid issue", "priority": "High", "status": "Open"},
+  {"id": "ISS-001", "title": "Duplicate ID issue", "priority": "Low", "status": "Open"},
+  {"id": "ISS-002", "title": "", "priority": "Medium", "status": "Open"},
+  {"id": "ISS-003", "title": "Wrong priority value", "priority": "Urgent", "status": "Open"},
+  {"id": "ISS-004", "title": "Wrong status value", "priority": "Low", "status": "Pending"}
+]
+""",
+    "README.md": """# DevInsight AI Lite — Week 01: Python Issue-Processing Utility
+
+- **Student Name:** فؤاد جميل صبحي البطاح (FOUAD JAMEEL SOBHI AL BATTAH)
+- **Course:** Field Training 2026 / 2027 (M.Training Academy)
+- **Deadline:** 1 January 2027
+
+## Run
+```bash
+python src/main.py
