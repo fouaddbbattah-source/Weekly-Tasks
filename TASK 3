@@ -1,1 +1,332 @@
+import os
 
+ROOT = "backend"
+
+files = {
+    "requirements.txt": """fastapi>=0.115.0
+uvicorn>=0.30.0
+sqlalchemy>=2.0.30
+pydantic>=2.7.0
+""",
+    "app/__init__.py": "",
+    "app/database.py": """import os
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./devinsight.db")
+
+connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+engine = create_engine(DATABASE_URL, connect_args=connect_args)
+
+
+@event.listens_for(engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, _connection_record):
+    if DATABASE_URL.startswith("sqlite"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON;")
+        cursor.close()
+
+
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+""",
+    "app/models.py": """from datetime import datetime, timezone
+from sqlalchemy import DateTime, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+from app.database import Base
+
+
+class Contributor(Base):
+    __tablename__ = "contributors"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    handle: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
+    role: Mapped[str] = mapped_column(String(32), default="reporter", nullable=False)
+
+    issues: Mapped[list["IssueRecord"]] = relationship(back_populates="reporter")
+
+
+class IssueRecord(Base):
+    __tablename__ = "issues"
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    external_key: Mapped[str] = mapped_column(String(32), unique=True, index=True, nullable=False)
+    title: Mapped[str] = mapped_column(String(160), nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    severity: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(String(24), default="Open", nullable=False)
+    reporter_id: Mapped[int | None] = mapped_column(
+        ForeignKey("contributors.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    reporter: Mapped[Contributor | None] = relationship(back_populates="issues")
+    audit_entries: Mapped[list["AuditLog"]] = relationship(
+        back_populates="issue",
+        cascade="all, delete-orphan",
+    )
+
+
+class AuditLog(Base):
+    __tablename__ = "audit_logs"
+    __table_args__ = (UniqueConstraint("id", name="uq_audit_id"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True, index=True)
+    issue_id: Mapped[int] = mapped_column(
+        ForeignKey("issues.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    action: Mapped[str] = mapped_column(String(40), nullable=False)
+    detail: Mapped[str] = mapped_column(String(240), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+
+    issue: Mapped[IssueRecord] = relationship(back_populates="audit_entries")
+""",
+    "app/schemas.py": """from datetime import datetime
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field
+
+SeverityLiteral = Literal["Critical", "High", "Medium", "Low"]
+StatusLiteral = Literal["Open", "In Progress", "Closed"]
+
+
+class ContributorCreate(BaseModel):
+    handle: str = Field(..., min_length=2, max_length=64)
+    role: Literal["reporter", "reviewer", "admin"] = "reporter"
+
+
+class ContributorOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    handle: str
+    role: str
+
+
+class IssueCreate(BaseModel):
+    external_key: str = Field(..., min_length=3, max_length=32, pattern=r"^[A-Z]{2,6}-\\d+$")
+    title: str = Field(..., min_length=3, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    severity: SeverityLiteral = "Medium"
+    status: StatusLiteral = "Open"
+    reporter_id: int | None = None
+
+
+class IssueUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=3, max_length=160)
+    description: str | None = Field(default=None, max_length=2000)
+    severity: SeverityLiteral | None = None
+    status: StatusLiteral | None = None
+
+
+class AuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    action: str
+    detail: str
+    recorded_at: datetime
+
+
+class IssueOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+    id: int
+    external_key: str
+    title: str
+    description: str
+    severity: str
+    status: str
+    reporter_id: int | None
+    created_at: datetime
+    audit_entries: list[AuditLogOut] = []
+""",
+    "app/main.py": """from fastapi import Depends, FastAPI, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, selectinload
+
+from app.database import Base, engine, get_db
+from app.models import AuditLog, Contributor, IssueRecord
+from app.schemas import (
+    ContributorCreate,
+    ContributorOut,
+    IssueCreate,
+    IssueOut,
+    IssueUpdate,
+)
+
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(
+    title="DevInsight AI Lite — Issue API",
+    version="0.3.0",
+    description="Persistent CRUD API for issue management with FastAPI and SQLAlchemy.",
+)
+
+
+@app.get("/health")
+def health_check():
+    return {"status": "ok"}
+
+
+@app.post("/contributors", response_model=ContributorOut, status_code=status.HTTP_201_CREATED)
+def create_contributor(payload: ContributorCreate, db: Session = Depends(get_db)):
+    contributor = Contributor(handle=payload.handle.strip(), role=payload.role)
+    db.add(contributor)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Contributor handle already exists.")
+    db.refresh(contributor)
+    return contributor
+
+
+@app.post("/issues", response_model=IssueOut, status_code=status.HTTP_201_CREATED)
+def create_issue(payload: IssueCreate, db: Session = Depends(get_db)):
+    if payload.reporter_id is not None:
+        reporter = db.get(Contributor, payload.reporter_id)
+        if not reporter:
+            raise HTTPException(status_code=400, detail="Referenced reporter_id does not exist.")
+
+    issue = IssueRecord(
+        external_key=payload.external_key.strip(),
+        title=payload.title.strip(),
+        description=payload.description.strip(),
+        severity=payload.severity,
+        status=payload.status,
+        reporter_id=payload.reporter_id,
+    )
+    db.add(issue)
+    try:
+        db.flush()
+        db.add(
+            AuditLog(
+                issue_id=issue.id,
+                action="CREATED",
+                detail=f"Initial status={issue.status}, severity={issue.severity}",
+            )
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Issue external_key already exists.")
+
+    stmt = (
+        select(IssueRecord)
+        .options(selectinload(IssueRecord.audit_entries))
+        .where(IssueRecord.id == issue.id)
+    )
+    return db.scalar(stmt)
+
+
+@app.get("/issues", response_model=list[IssueOut])
+def list_issues(
+    status_filter: str | None = Query(default=None, alias="status"),
+    severity: str | None = None,
+    db: Session = Depends(get_db),
+):
+    stmt = select(IssueRecord).options(selectinload(IssueRecord.audit_entries))
+    if status_filter:
+        stmt = stmt.where(IssueRecord.status == status_filter)
+    if severity:
+        stmt = stmt.where(IssueRecord.severity == severity)
+    stmt = stmt.order_by(IssueRecord.id.desc())
+    return list(db.scalars(stmt).all())
+
+
+@app.get("/issues/{issue_id}", response_model=IssueOut)
+def get_issue(issue_id: int, db: Session = Depends(get_db)):
+    stmt = (
+        select(IssueRecord)
+        .options(selectinload(IssueRecord.audit_entries))
+        .where(IssueRecord.id == issue_id)
+    )
+    issue = db.scalar(stmt)
+    if not issue:
+        raise HTTPException(status_code=404, detail="Issue not found.")
+    return issue
+
+
+@app.patch("/issues/{issue_id}", response_model=IssueOut)
+def update_issue(issue_id: int, payload: IssueUpdate, db: Session = Depends(get_db)):
+    stmt = (
+        select(IssueRecord)
+        .options(selectinload(IssueRecord.audit_entries))
+        .where(IssueRecord.id == issue_id)
+    )
+    issue = db.scalar(stmt)
+    if not issue:
+        raise HTTPException(status_code=404, detail="Issue not found.")
+
+    changes = []
+    if payload.title is not None:
+        issue.title = payload.title.strip()
+        changes.append("title")
+    if payload.description is not None:
+        issue.description = payload.description.strip()
+        changes.append("description")
+    if payload.severity is not None:
+        issue.severity = payload.severity
+        changes.append(f"severity={payload.severity}")
+    if payload.status is not None:
+        issue.status = payload.status
+        changes.append(f"status={payload.status}")
+
+    if changes:
+        db.add(
+            AuditLog(
+                issue_id=issue.id,
+                action="UPDATED",
+                detail=", ".join(changes),
+            )
+        )
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Database constraint violation.")
+    db.refresh(issue)
+    return issue
+
+
+@app.delete("/issues/{issue_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_issue(issue_id: int, db: Session = Depends(get_db)):
+    issue = db.get(IssueRecord, issue_id)
+    if not issue:
+        raise HTTPException(status_code=404, detail="Issue not found.")
+    db.delete(issue)
+    db.commit()
+""",
+    "API_DOCS.md": """# Week 03 — Backend & Database Documentation
+
+- **Student:** فؤاد جميل صبحي البطاح (FOUAD JAMEEL SOBHI AL BATTAH)
+- **Collaborator:** GhostReaperXX
+- **Deadline:** 1 January 2027
+
+## Setup & Run (Isolated Test DB)
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\\Scripts\\activate
+pip install -r requirements.txt
+DATABASE_URL="sqlite:///./test_issues.db" uvicorn app.main:app --reload
