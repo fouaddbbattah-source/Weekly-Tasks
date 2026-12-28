@@ -1,1 +1,65 @@
+import os
 
+files = {
+    "backend/app/duplicate_detector.py": """from difflib import SequenceMatcher
+from typing import Iterable
+
+
+def find_similar_issues(
+    candidate_text: str,
+    existing_issues: Iterable[dict],
+    threshold: float = 0.55,
+    limit: int = 3,
+) -> list[dict]:
+    \"\"\"
+    Returns potential duplicate issues ranked by normalized text similarity.
+    Each item in `existing_issues` should contain: id, external_key, title, description.
+    \"\"\"
+    needle = " ".join(candidate_text.lower().split())
+    if not needle:
+        return []
+
+    matches: list[dict] = []
+    for item in existing_issues:
+        target_text = f"{item.get('title', '')} {item.get('description', '')}".strip()
+        haystack = " ".join(target_text.lower().split())
+        if not haystack:
+            continue
+        score = SequenceMatcher(None, needle, haystack).ratio()
+        if score >= threshold:
+            matches.append(
+                {
+                    "id": item.get("id"),
+                    "external_key": item.get("external_key"),
+                    "title": item.get("title"),
+                    "similarity": round(score, 3),
+                }
+            )
+
+    matches.sort(key=lambda m: m["similarity"], reverse=True)
+    return matches[:limit]
+""",
+    "FINAL_RELEASE.md": """# Final Capstone Delivery — DevInsight AI Lite (Week 08)
+
+- **Student:** فؤاد جميل صبحي البطاح (FOUAD JAMEEL SOBHI AL BATTAH)
+- **Instructor Collaborator:** GhostReaperXX
+- **Release Tag:** `v1.0.0-final` (update after pushing final commit)
+- **Live HTTPS URL:** `<PUT_YOUR_RENDER_URL_HERE>`
+- **Deadline:** 1 January 2027
+
+## 1. Requirements Audit & Evidence Mapping
+| Req ID | Feature | Implementation | Verification Evidence |
+| :--- | :--- | :--- | :--- |
+| FR-01 | Issue ingestion & validation | `src/processor.py`, `backend/app/schemas.py` | Valid/invalid JSON samples + `test_reject_invalid_payload` |
+| FR-02 | Persistent CRUD + Audit Trail | `backend/app/models.py`, `backend/app/main.py` | `test_create_and_retrieve_issue_workflow`, `test_update_and_delete_issue` |
+| FR-03 | Access Control for writes | `backend/app/security.py` | `test_denied_access_without_api_key` (`401 Unauthorized`) |
+| FR-04 | Responsive Web UI | `backend/templates/`, `backend/static/app.js` | Create, edit, filter, status update screenshots |
+| FR-05 | Category Classification (ML) | `ml/train_and_evaluate.py`, `backend/app/classifier_service.py` | `ml/artifacts/evaluation_results.json` & `ml/model_card.md` |
+| FR-06 | Duplicate Suggestions | `backend/app/duplicate_detector.py` | Demonstrated during live demo & unit check |
+| NFR-01 | CI Automation | `.github/workflows/ci.yml` | Passing GitHub Actions run on `main` |
+| NFR-02 | Cloud Persistence | `render.yaml`, Neon Free PostgreSQL | Record persists across Render redeploy |
+
+## 2. Known Limitations
+- **Render Free cold start:** The free web service sleeps after inactivity; the first request may take several seconds to wake up.
+- **Local filesystem ephemerality:** Do not store persistent records in SQLite on Render; production uses Neon PostgreSQL via `DATABASE_URL`.
+-
