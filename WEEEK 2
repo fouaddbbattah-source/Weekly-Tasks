@@ -1,0 +1,58 @@
+# Week 02 — Requirements and Design (DevInsight AI Lite)
+**Repository:** https://github.com/fouadalbattah-source/Weekly-Tasks  
+**Student:** FOUAD JAMEEL SOBHI AL BATTAH (`fouadalbattah-source`)
+
+## 1. Users & Workflows
+- **Reporter:** Submits an issue with ID, title, priority, and status.
+- **Reviewer:** Validates fields, detects duplicate IDs, and logs errors without stopping the batch.
+- **Maintainer:** Searches, sorts by priority (`critical` > `high` > `medium` > `low`), updates status (`open` -> `in_progress` -> `closed`), and views summaries.
+
+## 2. SRS
+- **FR-01:** Load JSON/CSV issue records into `Issue` objects.
+- **FR-02:** Validate required fields, allowed enums, and duplicate IDs.
+- **FR-03:** Lookup by ID (`O(1)` average via `dict`) and search by text.
+- **FR-04:** Sort by priority, status, or ID.
+- **FR-05:** Produce summary counts for valid records and errors.
+- **NFR-01:** Handle 10,000 records in < 2s on standard hardware.
+- **NFR-02:** Isolate malformed records in `errors` list.
+
+## 3. User Stories & Acceptance Criteria
+- **US-01:** As a reporter, I can submit an issue; rejected if `id` or `title` is empty.
+- **US-02:** As a reviewer, duplicate IDs are rejected and recorded in `errors`.
+- **US-03:** As a maintainer, issues sort by priority from `critical` to `low`.
+
+## 4. Backlog & Mapping
+| ID | Work Item | Priority | Req | Feature Mapping | Status |
+|---|---|---|---|---|---|
+| WI-1 | JSON loader & validation | P0 | FR-01, FR-02 | `Issue.from_dict()`, `load_json_file()` | Done |
+| WI-2 | Duplicate ID detection | P0 | FR-02, NFR-02 | `load_records()` + `set` | Done |
+| WI-3 | Search & sort | P1 | FR-03, FR-04 | `get_by_id()`, `search()`, `sort_issues()` | Done |
+| WI-4 | Summary & CLI | P1 | FR-05, NFR-01 | `summary()`, `main()` | In Progress |
+| WI-5 | Status updates | P2 | FR-04 | Planned update method | Planned |
+
+## 5. Diagrams
+```mermaid
+flowchart LR
+    Reporter((Reporter)) --> UC1[Submit Issue]
+    Reviewer((Reviewer)) --> UC2[Validate & Deduplicate]
+    Maintainer((Maintainer)) --> UC3[Search & Sort]
+    Maintainer --> UC4[Summary & Status]
+erDiagram
+    ISSUE {
+        string issue_id PK
+        string title
+        string priority
+        string status
+    }
+    VALIDATION_ERROR {
+        int error_id PK
+        string issue_id FK
+        string reason
+    }
+    ISSUE ||--o{ VALIDATION_ERROR : logs
+flowchart TB
+    Input[JSON/CSV] --> Validator[Validator & Set Dedup]
+    Validator --> Store[(Dict Index)]
+    Validator --> Errors[(Error List)]
+    Store --> Query[Search / Sort / Summary]
+    
