@@ -1,0 +1,46 @@
+failed login activity")
+        return (1 if reasons else 0, "; ".join(reasons))
+
+    rule_results = df.apply(rule_check, axis=1)
+    df["rule_pred"] = [r[0] for r in rule_results]
+    df["evidence"] = [r[1] for r in rule_results]
+
+    # Isolation Forest on behavioral features
+    feature_cols = [
+        "total_attempts", "failed_attempts", "success_attempts",
+        "unique_ips", "unique_countries", "off_hours_count"
+    ]
+    # Time-based split: train on first 10 days, evaluate on remaining days
+    split_date = df["window"].min() + timedelta(days=10)
+    train_mask = df["window"] < split_date
+    test_df = df[~train_mask].copy()
+
+    model = IsolationForest(n_estimators=100, contamination=0.05, random_state=42)
+    model.fit(df.loc[train_mask, feature_cols])
+
+    preds = model.predict(test_df[feature_cols])
+    test_df["iforest_pred"] = np.where(preds == -1, 1, 0)
+
+    return test_df
+
+
+# 5. Evaluate and export alerts to CSV
+def evaluate_and_export(test_df, output_alerts="alerts_report.csv"):
+    y_true = test_df["is_attack"]
+    for name, col in [("Rule-Based", "rule_pred"), ("Isolation Forest", "iforest_pred")]:
+        p = precision_score(y_true, test_df[col], zero_division=0)
+        r = recall_score(y_true, test_df[col], zero_division=0)
+        f1 = f1_score(y_true, test_df[col], zero_division=0)
+        print(f"{name:18s} -> Precision: {p:.2f} | Recall: {r:.2f} | F1: {f1:.2f}")
+
+    alerts = test_df[(test_df["rule_pred"] == 1) | (test_df["iforest_pred"] == 1)].copy()
+    alerts.to_csv(output_alerts, index=False, encoding="utf-8-sig")
+    print(f"Saved {len(alerts)} alerts to {output_alerts}")
+
+
+if __name__ == "__main__":
+    csv_file = generate_logs()
+    logs_df = load_and_validate_logs(csv_file)
+    features_df = extract_features(logs_df)
+    test_results = detect_anomalies(features_df)
+    evaluate_and_export(test_results)
